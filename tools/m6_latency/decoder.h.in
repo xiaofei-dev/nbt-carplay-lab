@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Test upstream NAL splitting with the bytes captured by the fake writer.
+ * The decoder itself is replaced by a frame sequence check. */
+static unsigned char g_input[16000], g_au[16000];
+static unsigned g_au_len, g_au_slices, delivered, pos, chunk, split_at;
+static long g_au_mark;
+static int g_quit=0,g_side=0;
+static struct { int bench; } dec_opt={1};
+static struct { long long last_alive; } g_win;
+#define AU_SIZE sizeof(g_au)
+#define INPUT_SIZE sizeof(g_input)
+#define CP_ALIVE "\0\0\0\1\x0c"
+#define SN_MARK "\0\0\0\1\x1f"
+#define g_opt dec_opt
+#define now_ms() ticks
+#define unlink(path) ((void)0)
+#define window_policy() ((void)0)
+#define side_camera() 0
+#define stats_maybe() ((void)0)
+#define mark_out() exit(84)
+static void decode(const unsigned char* p,size_t n) {
+    ++delivered;
+    if(n<7 || p[n-1]!=(unsigned char)delivered)exit(85);
+}
+static int decoder_read(void *buf, size_t n){
+    if(pos==used){
+        if(delivered!=40)exit(86); /* no extra next frame or EOF to release the last picture */
+        return 0;
+    }
+    if(n>chunk)n=chunk;
+    if(split_at>pos && n>split_at-pos)n=split_at-pos;
+    if(n>used-pos)n=used-pos;
+    memcpy(buf,received+pos,n);pos+=(unsigned)n;return (int)n;
+}
+#undef read
+#define read(fd,b,n) decoder_read(b,n)
+/*DECODER*/
+#undef read
+#undef g_opt
+static void parser_checks(void) {
+    static const unsigned char aud[6]={0,0,0,1,9,240};
+    unsigned char v[16]={0,0,0,1,0x65,0x80,1};
+    g_opt.wireless=0;
+    delay_ms=limit=used=calls=interrupt_write=0;
+    for(unsigned i=1;i<=40;i++){
+        v[4]=i%8==1?0x65:0x41; v[6]=(unsigned char)i;
+        visible_frame(v,7,sizeof(v),aud,6);
+    }
+    unsigned count=0;
+    for(chunk=1;chunk<=64;++chunk){
+        for(split_at=0;split_at<13;split_at++){
+            pos=delivered=0;
+            if(read_session(1)!=0 || delivered!=40)exit(87);
+            ++count;
+        }
+    }
+    printf("parser_cases=%u frames_per_case=40\n",count);
+}

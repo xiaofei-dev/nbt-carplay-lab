@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 32
+#endif
+static volatile int g_closing;
+static unsigned fifo_logs, calls, used, limit, interrupt_write;
+static unsigned char received[10000];
+static char fifo_log[256];
+#define say(...) (fifo_logs++,snprintf(fifo_log,sizeof(fifo_log),__VA_ARGS__))
+static int g_fifo=1, g_params_n=0, delay_ms=0;
+static long long g_fifo_retry;
+static FILE *g_dump;
+static unsigned char g_params[8];
+#define fcntl(...) (0)
+#define airplay_key_frame() ((void)0)
+static int test_write(const unsigned char *p,unsigned n) {
+    if(interrupt_write){interrupt_write=0;errno=EINTR;return -1;}
+    ticks+=delay_ms;
+    if(limit && n>limit)n=limit;
+    if(n>sizeof(received)-used)exit(72);
+    memcpy(received+used,p,n);used+=n;++calls;
+    return (int)n;
+}
+#define write(fd,b,n) test_write(b,n)
+/*EXTRACT*/
+#undef say
+#undef write
+static void fifo_checks(void){
+    unsigned char frame[8200],expected[8200];
+    static const unsigned char aud[6]={0,0,0,1,9,240};
+    int delays[]={1,32,33,120,2};
+    g_opt.fifo="simulated";
+    g_opt.wireless=0;
+    memset(frame,0,sizeof(frame));
+    for(int i=0;i<5;i++){
+        delay_ms=delays[i];
+        if(i==4)ticks+=5100;
+        if(fifo_write(frame,3)!=0)exit(73);
+    }
+    printf("fifo_logs=%u last=%s\n",fifo_logs,fifo_log);
+    if(fifo_logs!=(STOCK?0:2))exit(74);
+    if(fifo_logs && !strstr(fifo_log,"writes=4 over32ms=2 maxWriteMs=120"))exit(75);
+    delay_ms=0;
+    unsigned normal=0;
+    for(unsigned i=0;i<20000;i++){
+        unsigned n=i%8191+1;
+        unsigned capacity=n+6;
+        if(i>=10000){
+            if(i%7==0)n=0;
+            capacity=n+i%8;
+            g_opt.wireless=i%3==0;
+            limit=i%2==0?37:0;
+            interrupt_write=i%11==0;
+        }
+        used=calls=0;
+        memset(frame,(int)(i&255),n);
+        memset(frame+n,0xEE,8);
+        memcpy(expected,frame,n);
+        memcpy(expected+n,aud,sizeof(aud));
+        visible_frame(frame,n,capacity,aud,sizeof(aud));
+        if(used!=n+6 || memcmp(expected,received,n+6))exit(76);
+        for(unsigned j=capacity;j<n+8;j++)if(frame[j]!=0xEE)exit(77);
+        if(i<10000) normal+=calls;
+        if(!limit && calls!=((!n || (!STOCK && M6_JOIN_AUD && !g_opt.wireless && capacity-n>=6))?1u:2u))exit(78);
+    }
+    printf("frame_cases=20000 normal_write_calls=%u\n",normal);
+}
