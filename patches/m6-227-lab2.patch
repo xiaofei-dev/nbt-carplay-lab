@@ -1,0 +1,1459 @@
+diff --git a/src/carplay/cp_airplay.c b/src/carplay/cp_airplay.c
+index 57f6e67b74dd1ca9a15ebb1695562056b12ff0cc..612d80c6392fafe0dbd6a7cb783a7d8aab894ec7 100644
+--- a/src/carplay/cp_airplay.c
++++ b/src/carplay/cp_airplay.c
+@@ -242,7 +242,7 @@ struct session {
+     struct cipher ev;
+     unsigned ev_cseq;
+     int ev_busy;              /* event_send()s on this session right now (under g_m): it is freed only at 0 */
+-    unsigned ev_answered;     /* the iPhone's answers to them (event_thread) */
++    unsigned ev_answered;     /* event_thread writes, input reads: both under g_m */
+     long long ev_backlog_ms;  /* when the backlog was last logged */
+     pthread_t ev_thread;
+     int ev_thread_on;
+@@ -1215,7 +1215,7 @@ static int event_send(struct bp* command)
+ {
+     char head[200];
+     unsigned char *body, *plain, *wire;
+-    unsigned bn, wn, sent;
++    unsigned bn, wn, pending;
+     int k, fd, r = -1;
+     struct session* s;
+     body = bp_encode(command, &bn);
+@@ -1236,12 +1236,12 @@ static int event_send(struct bp* command)
+     k = snprintf(head, sizeof(head), "POST /command RTSP/1.0\r\nContent-Type: " PLIST
+                                      "\r\nContent-Length: %u\r\nCSeq: %u\r\n\r\n",
+                  bn, ++s->ev_cseq);
+-    sent = s->ev_cseq;
++    pending = s->ev_cseq - s->ev_answered;   /* take one consistent snapshot */
+     pthread_mutex_unlock(&g_m);
+     /* the backlog: messages the iPhone has not answered yet, logged at most once in 5 s from 20 on */
+-    if (sent - s->ev_answered >= 20 && ms_now() - s->ev_backlog_ms >= 5000) {
++    if (pending >= 20 && ms_now() - s->ev_backlog_ms >= 5000) {
+         s->ev_backlog_ms = ms_now();
+-        say("airplay: event connection: %u messages not answered yet", sent - s->ev_answered);
++        say("airplay: event connection: %u messages not answered yet", pending);
+     }
+     plain = (unsigned char*)malloc((unsigned)k + bn);
+     if (plain) {
+@@ -1252,8 +1252,8 @@ static int event_send(struct bp* command)
+             const long long t0 = ms_now();
+             r = net_send(fd, wire, (int)wn);
+             if (r) {
+-                say("airplay: event connection: a message not taken in %lld ms (%u not answered): shut down",
+-                    ms_now() - t0, sent - s->ev_answered);
++                say("airplay: event connection: a message not taken in %lld ms (%u pending at send): shut down",
++                    ms_now() - t0, pending);
+                 net_shutdown(fd);
+             }
+             free(wire);
+@@ -1310,9 +1310,12 @@ static void* event_thread(void* arg)
+             break;
+         }
+         while ((used = parse_request(plain, pn, &q)) > 0) {
+-            if (!strncmp(q.method, "RTSP/", 5) || !strncmp(q.method, "HTTP/", 5))
+-                ++s->ev_answered;   /* the iPhone's answer to one of ours (event_send's backlog) */
+-            else {   /* a request, not an answer */
++            if (!strncmp(q.method, "RTSP/", 5) || !strncmp(q.method, "HTTP/", 5)) {
++                pthread_mutex_lock(&g_m);
++                if (s->ev_answered != s->ev_cseq)
++                    ++s->ev_answered;   /* do not underflow an empty backlog */
++                pthread_mutex_unlock(&g_m);
++            } else {   /* a request, not an answer */
+                 struct response a;
+                 unsigned char* wire;
+                 unsigned wn;
+diff --git a/src/carplay/cp_iap2.c b/src/carplay/cp_iap2.c
+index 7e22ce371d4d3f207ccdb8f49bcb32709cf007f4..97eab9586032bae334cc4988c23c899eda38385b 100644
+--- a/src/carplay/cp_iap2.c
++++ b/src/carplay/cp_iap2.c
+@@ -1006,7 +1006,10 @@ static void queue_centre(struct link* l, const struct q_list* q)
+         from = g_np.count - q->songs;
+     if (from == q->start)   /* it is that part already: the iPhone would not answer (car 2026-12-29) */
+         return;
+-    if (g_np.index == ~0u || g_np.index == l->q.centre || ms_now() - l->q.centre_at < 5000 ||
++    /* The cooldown starts at a real request, never at system boot.
++     * The no-centre sentinel also covers the first five seconds of uptime. */
++    if (g_np.index == ~0u || g_np.index == l->q.centre ||
++        (l->q.centre != ~0u && ms_now() - l->q.centre_at < 5000) ||
+         !q_centre(q->start, q->songs, g_np.index, g_np.count))
+         return;
+     l->q.centre = g_np.index;
+@@ -2254,6 +2257,7 @@ int iap2_run(const struct iap2_io* io, const struct iap2_carplay* cp, int mode)
+     l->sent_seq = l->wire_seq = l->acked = 99;
+     l->peer_window = 1;
+     l->marker_at = t0;
++    l->q.centre = ~0u;
+     l->q.on = location_link(l);   /* the link that stays: the list comes for the whole session */
+     if (l->q.on) {
+         flag_clear(QUEUE_FILE);   /* of a session that ended without queue_end */
+diff --git a/src/carplay/cp_input.c b/src/carplay/cp_input.c
+index 6de7b45b7d11400e3e2fb12c58e700a06b00583c..36eb49ea156f3cc1e793939fa395ae2a0f3e9104 100644
+--- a/src/carplay/cp_input.c
++++ b/src/carplay/cp_input.c
+@@ -82,18 +82,96 @@ static int g_wheel;
+ static long long g_wheel_held;   /* since when turns wait for the iPhone (0: none wait) */
+ enum { WHEEL_BACKLOG = 4, WHEEL_HOLD_MS = 1000, WHEEL_POLL_MS = 40 };
+ 
++/* A single detent after a quiet period can be waiting behind media / UI
++ * requests. Recheck sooner ONLY for that detent, if all replies arrive.
++ * No timer at rest, no synthetic input, no early send into a busy queue.
++ * A later detent can arrive after this one has already been delivered.
++ * Never switch to fast polling in the middle of a run of detents.
++ * Both early policies stay off by default: a follow-up under existing
++ * congestion caused longer stalls on some traces. A/B tests opt in. */
++#ifndef M6_WHEEL_SINGLE
++#define M6_WHEEL_SINGLE 0
++#endif
++#ifndef M6_WHEEL_TAIL
++#define M6_WHEEL_TAIL 0
++#endif
++static long long last_turn_ms;
++static int turn_gap_ms;
++static long long wheel_sample_ms;
++static int wheel_peak;
++
++static void note_turn(long long now, int delta)
++{
++    const long long gap = now - last_turn_ms;
++    if (!last_turn_ms || gap > 400 || gap < 0)
++        turn_gap_ms = 0;
++    else
++        turn_gap_ms = gap ? (int)gap : 1;
++    if (!M6_WHEEL_TAIL && (g_wheel || (delta != 1 && delta != -1)) && !turn_gap_ms)
++        turn_gap_ms = 1;
++    last_turn_ms = now;
++}
++
++static int input_poll_ms(void)
++{
++    if ((M6_WHEEL_SINGLE || M6_WHEEL_TAIL) && !g_opt.wireless && g_wheel && g_wheel_held) {
++        const long long idle = ms_now() - last_turn_ms;
++        if (M6_WHEEL_SINGLE && !turn_gap_ms && idle >= 0 && idle < 160)
++            return 10;
++        if (M6_WHEEL_TAIL && idle >= (turn_gap_ms ? 2 * turn_gap_ms + 80 : 0) && idle < 240)
++            return 10;
++    }
++    return WHEEL_POLL_MS;
++}
++
++/* Input thread only. No raw key data. At most one summary per five seconds
++ * of activity. HID call time ends at local submission, not screen display. */
++static void wheel_stats(long long start, long long done, int force)
++{
++    static unsigned batches, held, forced;
++    static int peak;
++    static long long last, max_hold, max_send;
++    ++batches;
++    if (wheel_sample_ms) {
++        ++held;
++        if (force) ++forced;
++        if (start - wheel_sample_ms > max_hold) max_hold = start - wheel_sample_ms;
++    }
++    if (wheel_peak > peak) peak = wheel_peak;
++    if (done - start > max_send) max_send = done - start;
++    if (!last || done - last >= 5000) {
++        say("m6cp: wheel t=%lld batches=%u held=%u forcedHeld=%u peakPending=%d maxHoldMs=%lld maxHidCallMs=%lld",
++            done, batches, held, forced, peak, max_hold, max_send);
++        last = done;
++        peak = 0;
++        max_hold = max_send = 0;
++        batches = held = forced = 0;
++    }
++}
++
+ /* force: a key follows (the turns go first, in their order) */
+ static void wheel_flush(int force)
+ {
+-    if (!g_wheel)
++    int backlog;
++    long long start;
++    if (!g_wheel) {
++        wheel_peak = 0;
++        wheel_sample_ms = 0;
++        /* Preserve the original congestion deadline if turns cancel. A
++         * fresh one here could add a second of lag to the next detent. */
+         return;
+-    if (!force && airplay_event_backlog() > WHEEL_BACKLOG) {
++    }
++    backlog = force ? 0 : airplay_event_backlog();
++    if (backlog > wheel_peak) wheel_peak = backlog;
++    if (backlog > WHEEL_BACKLOG) {
+         const long long now = ms_now();
++        if (!wheel_sample_ms) wheel_sample_ms = now;
+         if (!g_wheel_held)
+             g_wheel_held = now;
+         if (now - g_wheel_held < WHEEL_HOLD_MS)
+             return;   /* the iPhone is behind: added up until it catches up (input_thread asks again) */
+     }
++    start = ms_now();
+     g_wheel_held = 0;
+     while (g_wheel) {
+         const int step = g_wheel > 127 ? 127 : g_wheel < -127 ? -127 : g_wheel;
+@@ -101,6 +179,9 @@ static void wheel_flush(int force)
+         g_wheel -= step;
+     }
+     knob(0, 0, 0);
++    wheel_stats(start, ms_now(), force);
++    wheel_peak = 0;
++    wheel_sample_ms = 0;
+ }
+ 
+ /* HOME (MENU, the long push) is CarPlay's Dashboard in one press, from anywhere (owner 2026-12-31). The iPhone's own home
+@@ -153,6 +234,8 @@ static void line(const char* l)
+     unsigned code;
+     int value;
+     if (sscanf(l, "R %u %d", &code, &value) == 2) {
++        if ((M6_WHEEL_SINGLE || M6_WHEEL_TAIL) && !g_opt.wireless && value)
++            note_turn(ms_now(), value);
+         g_wheel += g_opt.knob_invert ? -value : value;
+         return;
+     }
+@@ -292,8 +375,11 @@ static void waiting(void)
+     if (airplay_connected()) {
+         wheel_flush(0);
+         home_next();
+-    } else
++    } else {
+         g_wheel = g_home_due = 0;
++        g_wheel_held = last_turn_ms = wheel_sample_ms = 0;
++        turn_gap_ms = wheel_peak = 0;
++    }
+ }
+ 
+ /* A line longer than the buffer (nbt_knob's are under 50 bytes) is skipped up to its end and the lines after it are
+@@ -303,6 +389,7 @@ static void* input_thread(void* arg)
+ {
+     char buf[512];
+     unsigned n = 0, skipped = 0;
++    long long next_check = 0;
+     int fd, skipping = 0;
+     (void)arg;
+     /* read and write: the FIFO never reports end of file while nbt_knob is restarted */
+@@ -321,21 +408,48 @@ static void* input_thread(void* arg)
+             skipping = 1;
+             n = 0;
+         }
+-        if (g_wheel || g_home_due) {   /* asked again every WHEEL_POLL_MS until a line comes */
++        if (g_wheel || g_home_due) {
+             fd_set rd;
+-            struct timeval tv = {0, WHEEL_POLL_MS * 1000};
++            int ready, poll_ms = g_home_due ? WHEEL_POLL_MS : input_poll_ms();
++            const long long now = ms_now();
++            struct timeval tv;
++            if (!next_check)
++                next_check = now + WHEEL_POLL_MS;
++            if (next_check <= now) {
++                next_check = 0;
++                waiting();
++                continue;
++            }
++            if (next_check - now < poll_ms)
++                poll_ms = (int)(next_check - now);
++            tv.tv_sec = 0;
++            tv.tv_usec = poll_ms * 1000;
+             FD_ZERO(&rd);
+             FD_SET(fd, &rd);
+-            if (select(fd + 1, &rd, 0, 0, &tv) == 0) {
++            ready = select(fd + 1, &rd, 0, 0, &tv);
++            if (ready < 0) {
++                if (errno == EINTR)
++                    continue;   /* no readable FIFO promised: do not enter blocking read */
++                say("input: select: %s", strerror(errno));
++                break;
++            }
++            if (!ready) {
++                /* Do not send a new pair into a queue that is still busy on
++                 * an early check. Preserve the ordinary 40 ms checks. */
++                if (poll_ms < WHEEL_POLL_MS && ms_now() < next_check && airplay_event_backlog() > 0)
++                    continue;
++                next_check = 0;
+                 waiting();
+                 continue;
+             }
+         }
++        /* Keep the timed wait across an interrupted read. */
+         r = read(fd, buf + n, sizeof(buf) - 1 - n);
+         if (r < 0 && errno == EINTR)
+             continue;
+         if (r <= 0)
+             break;
++        next_check = 0;
+         n += (unsigned)r;
+         buf[n] = 0;
+         p = buf;
+diff --git a/src/carplay/cp_ncm.c b/src/carplay/cp_ncm.c
+index e6fb48365eb55ead4d6a65eb5f6de1207b197bcd..267c3d09b5f0bc0e4191752c13debd07621504a2 100644
+--- a/src/carplay/cp_ncm.c
++++ b/src/carplay/cp_ncm.c
+@@ -43,6 +43,7 @@ static unsigned g_seq, g_packet;
+ static struct {
+     unsigned char b[NTB_HEAD + FRAME_MAX + 1];
+     unsigned n;
++    long long queued_ms;   /* protected by g_tx */
+ } g_txq[TXQ];
+ static unsigned g_tx_head, g_tx_count;
+ static unsigned long long g_tx_dropped;
+@@ -127,6 +128,8 @@ static err_t link_output(struct netif* netif, struct pbuf* p)
+     if (len % g_packet == 0)   /* the iPhone's read ends with a packet that is not full */
+         block[len++] = 0;
+     g_txq[(g_tx_head + g_tx_count) % TXQ].n = len;
++    if (!g_opt.wireless)
++        g_txq[(g_tx_head + g_tx_count) % TXQ].queued_ms = ms_now();
+     ++g_tx_count;
+     pthread_cond_signal(&g_tx_c);
+     pthread_mutex_unlock(&g_tx);
+@@ -137,11 +140,14 @@ static err_t link_output(struct netif* netif, struct pbuf* p)
+ static void* sender(void* arg)
+ {
+     unsigned long long errors = 0;
++    unsigned high = 0, transfers = 0, failed = 0;
++    long long since = 0, queue_peak = 0, send_peak = 0;
+     (void)arg;
+     pthread_mutex_lock(&g_tx);
+     while (!g_stop) {
+         unsigned char* block;
+-        unsigned len;
++        unsigned len, depth;
++        long long queued;
+         int r;
+         if (!g_tx_count) {
+             struct timespec t;
+@@ -151,8 +157,28 @@ static void* sender(void* arg)
+         }
+         block = g_txq[g_tx_head].b;
+         len = g_txq[g_tx_head].n;
++        depth = g_tx_count;
++        queued = g_txq[g_tx_head].queued_ms;
+         pthread_mutex_unlock(&g_tx);
+-        r = g_send(g_ctx, block, len);
++        if (!g_opt.wireless) {
++            const long long start = ms_now();
++            long long done;
++            r = g_send(g_ctx, block, len);
++            done = ms_now();
++            if (depth > high) high = depth;
++            if (start - queued > queue_peak) queue_peak = start - queued;
++            if (done - start > send_peak) send_peak = done - start;
++            if (r) ++failed;
++            ++transfers;
++            if (!since || done - since >= 5000) {
++                say("m6cp: ncm t=%lld tx=%u depth=%u queueMs=%lld sendMs=%lld errors=%u packet=%u",
++                    done, transfers, high, queue_peak, send_peak, failed, g_packet);
++                queue_peak = send_peak = 0;
++                transfers = high = failed = 0;
++                since = done;
++            }
++        } else
++            r = g_send(g_ctx, block, len);
+         pthread_mutex_lock(&g_tx);
+         g_tx_head = (g_tx_head + 1) % TXQ;
+         --g_tx_count;
+diff --git a/src/carplay/cp_screen.c b/src/carplay/cp_screen.c
+index 7fa8c36817904d8a68bc8700c7fe3e2d468c2831..c651f099decac17dc3a4a9c092881a6d497ab44b 100644
+--- a/src/carplay/cp_screen.c
++++ b/src/carplay/cp_screen.c
+@@ -33,6 +33,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/select.h>
+ #include <unistd.h>
+ #include "cp.h"
+ #include "cp_annexb.h"
+@@ -55,6 +56,81 @@ static unsigned long long g_frames;
+ 
+ static long long g_fifo_retry;
+ 
++/* Screen thread only. Count completed writes, not inter-frame idle time. */
++static void fifo_stats(long long now, long long elapsed)
++{
++    static unsigned writes, slow;
++    static long long last, peak;
++    ++writes;
++    if (elapsed >= 33) ++slow;
++    if (elapsed > peak) peak = elapsed;
++    if (!last || now - last >= 5000) {
++        say("m6cp: fifo t=%lld writes=%u over32ms=%u maxWriteMs=%lld", now, writes, slow, peak);
++        last = now;
++        writes = slow = 0;
++        peak = 0;
++    }
++}
++
++/* A stalled reader must not keep screen_close() waiting for ever. Only
++ * wired uses nonblocking writes. Wait for space in short, interruptible
++ * slices. A short write is progress, never a reason to drop the tail. */
++static void fifo_writable(int consecutive)
++{
++    fd_set ready;
++    struct timeval tv;
++    if (g_fifo >= FD_SETSIZE) {
++        usleep(2000);
++        return;
++    }
++    FD_ZERO(&ready);
++    FD_SET(g_fifo, &ready);
++    tv.tv_sec = 0;
++    tv.tv_usec = 20000;
++    /* Some pipes report ready with less room than an atomic write needs. */
++    if (select(g_fifo + 1, 0, &ready, 0, &tv) < 0 || consecutive >= 4)
++        usleep(1000);
++}
++
++static int fifo_transfer(const unsigned char* b, unsigned n)
++{
++    long long began = ms_now();
++    int consecutive = 0;
++    while (n) {
++        const ssize_t w = write(g_fifo, b, n);
++        const int saved = w < 0 ? errno : 0;
++        const long long done = ms_now();
++        if (w > 0) {
++            fifo_stats(done, done - began);
++            b += w;
++            n -= (unsigned)w;
++            began = done;
++            consecutive = 0;
++            if (!n || g_opt.wireless || (!g_closing && !g_stop))
++                continue;
++        } else if (saved == EINTR || (!g_opt.wireless && saved == EAGAIN)) {
++            if (g_opt.wireless)
++                continue;
++            if (!g_closing && !g_stop && done - began < 1000) {
++                if (saved == EAGAIN)
++                    fifo_writable(++consecutive);
++                continue;
++            }
++        }
++        if (g_closing || g_stop)
++            say("screen: shutdown during FIFO write");
++        else if (done - began >= 1000)
++            say("screen: decoder FIFO stalled for %lld ms, waiting for a clean frame", done - began);
++        else
++            say("screen: FIFO: %s (the decoder went away)", strerror(saved ? saved : EIO));
++        close(g_fifo);
++        g_fifo = -1;
++        g_fifo_retry = done + 1000;
++        return -1;
++    }
++    return 0;
++}
++
+ static int fifo_write(const unsigned char* b, unsigned n)
+ {
+     if (g_dump)
+@@ -72,36 +148,35 @@ static int fifo_write(const unsigned char* b, unsigned n)
+             g_fifo_retry = ms_now() + 1000;
+             return -1;
+         }
+-        fcntl(g_fifo, F_SETFL, fcntl(g_fifo, F_GETFL) & ~O_NONBLOCK);
++        if (g_opt.wireless)
++            fcntl(g_fifo, F_SETFL, fcntl(g_fifo, F_GETFL) & ~O_NONBLOCK);
+         g_fifo_retry = 0;
+         say("screen: writing into %s", g_opt.fifo);
+         if (g_params_n && b != g_params) {   /* a decoder that comes late: parameters, and a key frame soon */
+-            const unsigned char* keep = g_params;
+-            if (write(g_fifo, keep, g_params_n) < 0) {
+-            }
++            if (fifo_transfer(g_params, g_params_n))
++                return -1;
+             airplay_key_frame();
+         }
+     }
+-    while (n) {
+-        /* diagnostic: this write blocks without a limit while nbt_decoder does not read; a long one is said once it
+-         * is over */
+-        const long long began = ms_now();
+-        const ssize_t w = write(g_fifo, b, n);
+-        if (ms_now() - began >= 1000)
+-            say("screen: the write into the decoder's FIFO took %lld ms (%u bytes)", ms_now() - began, n);
+-        if (w < 0) {
+-            if (errno == EINTR)
+-                continue;
+-            say("screen: FIFO: %s (the decoder went away)", strerror(errno));
+-            close(g_fifo);
+-            g_fifo = -1;
+-            g_fifo_retry = ms_now() + 1000;
+-            return -1;
+-        }
+-        b += w;
+-        n -= (unsigned)w;
++    return fifo_transfer(b, n);
++}
++
++/* Annex B is a byte stream. Deliver the delimiter in the same write when
++ * the existing conversion buffer has room. Never grow or copy the frame.
++ * Leave background sign-reader and wireless writes alone. */
++#ifndef M6_JOIN_AUD
++#define M6_JOIN_AUD 1
++#endif
++static int visible_frame(unsigned char* frame, unsigned n, unsigned capacity,
++                          const unsigned char* aud, unsigned aud_n)
++{
++    if (M6_JOIN_AUD && !g_opt.wireless && n && n <= capacity && capacity - n >= aud_n) {
++        memcpy(frame + n, aud, aud_n);
++        return fifo_write(frame, n + aud_n);
+     }
+-    return 0;
++    if (n && fifo_write(frame, n))
++        return -1;
++    return fifo_write(aud, aud_n);
+ }
+ 
+ /* with pause_hidden: 1 while the page has not been on screen for 0.5 s; back on screen, g_wait_key until a key frame.
+@@ -203,6 +278,8 @@ static void* screen_thread(void* arg)
+     unsigned reader_keys = 0;
+     int hidden_read = 0;   /* the page hidden: key frames for the reader (it needs them, no readback, no other guide) */
+     int heartbeats = 0;
++    unsigned bodies = 0, late_bodies = 0;
++    long long body_peak = 0, body_since = 0;
+     struct net_addr peer;
+     int c = -1;
+     static const unsigned char aud[6] = {0, 0, 0, 1, 0x09, 0xf0};
+@@ -239,6 +316,21 @@ static void* screen_thread(void* arg)
+         }
+         if (size && read_all(c, body, size))
+             break;
++        /* Header-to-body delivery only. A still iPhone picture may have no
++         * new frame for seconds. Never count time waiting for a new header. */
++        if (!g_opt.wireless && !op && size && !g_paused) {
++            const long long now = ms_now();
++            const long long dt = now - g_last_message;
++            if (dt > body_peak) body_peak = dt;
++            if (dt >= 33) ++late_bodies;
++            ++bodies;
++            if (!body_since || now - body_since >= 5000) {
++                say("m6cp: body t=%lld frames=%u over32ms=%u maxBodyMs=%lld", now, bodies, late_bodies, body_peak);
++                bodies = late_bodies = 0;
++                body_peak = 0;
++                body_since = now;
++            }
++        }
+         screen_paused();
+         if (g_wait_key && ms_now() - g_key_asked >= 1000) {
+             g_key_asked = ms_now();
+@@ -328,17 +420,22 @@ static void* screen_thread(void* arg)
+                 }
+                 continue;
+             }
+-            if (g_wait_key && !key)
++            if (!on || (g_wait_key && !key))
+                 continue;
+             if (g_wait_key) {
+                 g_wait_key = 0;
+                 say("screen: key frame: decoding again");
+             }
+-            if (key && g_params_n)
+-                fifo_write(g_params, g_params_n);
+-            if (on)
+-                fifo_write(annexb, on);
+-            fifo_write(aud, sizeof(aud));
++            if ((key && g_params_n && fifo_write(g_params, g_params_n)) ||
++                visible_frame(annexb, on, annexb == body ? cap : out_cap, aud, sizeof(aud))) {
++                /* A partial frame cannot be reported ready. Restart at an
++                 * IDR with its parameters after the FIFO becomes usable. */
++                if (!g_opt.wireless) {
++                    g_wait_key = 1;
++                    g_key_asked = ms_now();
++                    continue;
++                }
++            }
+             ++g_frames;
+             bytes += on;
+             if (!first) {
+@@ -394,6 +491,7 @@ int screen_open(const unsigned char key[32], unsigned short* port)
+     g_hidden_since = g_hidden_check = 0;
+     g_frames = 0;
+     g_last_message = 0;
++    g_fifo_retry = 0;
+     g_params_n = 0;
+     g_nal_len = 4;
+     if (pthread_create(&g_thread, 0, screen_thread, 0)) {
+diff --git a/src/carplay/cp_usb.c b/src/carplay/cp_usb.c
+index 6b122a1d7fedcd78ed7e312d2e53438e4527bf1d..50c0e944fcba8cef66d32961bbb2cec719d0a265 100644
+--- a/src/carplay/cp_usb.c
++++ b/src/carplay/cp_usb.c
+@@ -763,6 +763,7 @@ int usb_xfer(struct usb_pipe* p, void* data, unsigned n, unsigned ms, unsigned*
+ {
+     int rc = EOK;
+     *actual = 0;
++    p->empty_error = USB_EMPTY_NONE;  /* never reuse a status on an outstanding USB read */
+     if (n > p->size || g_closing || (g_gone && !p->pending))
+         return EINVAL;
+     if (!p->pending) {
+@@ -801,8 +802,14 @@ int usb_xfer(struct usb_pipe* p, void* data, unsigned n, unsigned ms, unsigned*
+         nv_copy(data, p->buf, p->actual);
+     if (rc == EOK && p->status && !p->actual && p->in) {
+         rc = ETIMEDOUT;   /* a read that ends with a status and nothing in it: as "nothing came" */
+-        if (p->status & 0x0a000000u)   /* ended with an error or aborted: the callers try again at once */
+-            usleep(50000);
++        /* The transfer has left the stack. Only the wired data reader
++         * handles its own pacing. Aborts retain the full delay. */
++        if (p->status & 0x0a000000u) {
++            if (p->defer_empty && !g_closing)
++                p->empty_error = (p->status & 0x08000000u) ? USB_EMPTY_ABORT : USB_EMPTY_ERROR;
++            else
++                usleep(50000);
++        }
+     }
+     return rc;
+ }
+diff --git a/src/carplay/cp_usb.h b/src/carplay/cp_usb.h
+index 249b8189f9818659b85b3e6c298529cdb3dceada..853c35f51e87afb2aea8bb64a8f7114add963f1a 100644
+--- a/src/carplay/cp_usb.h
++++ b/src/carplay/cp_usb.h
+@@ -7,6 +7,7 @@
+ 
+ #include <pthread.h>
+ 
++enum usb_empty_result { USB_EMPTY_NONE, USB_EMPTY_ERROR, USB_EMPTY_ABORT };
+ struct usbd_connection;
+ struct usbd_device;
+ struct usbd_pipe;
+@@ -22,6 +23,7 @@ struct usb_pipe {
+     unsigned max_in;       /* the most one read asks the stack for (0: size); see usb_fs_read */
+     unsigned odd;          /* completions with an unexpected status, logged up to 5 */
+     int in, interrupt;
++    int defer_empty, empty_error; /* only the wired NCM reader schedules its own completed-error retry */
+     pthread_mutex_t m;
+     pthread_cond_t c;
+     int done;
+diff --git a/src/carplay/nbt_carplay.c b/src/carplay/nbt_carplay.c
+index cef5c8edda529a0ba6fac7ec2bf93e59d0e8547c..6cec6737830e526bdcf2604739dac344a5b4d7ec 100644
+--- a/src/carplay/nbt_carplay.c
++++ b/src/carplay/nbt_carplay.c
+@@ -177,14 +177,49 @@ static int ncm_send(void* ctx, const unsigned char* block, unsigned n)
+     return 0;
+ }
+ 
++/* Soften one transient miss, not a bad or disconnected device. No change to
++ * the USB stack's timeouts or transfer ownership. Full delay until four good
++ * reads, after an error burst, and within 250 ms of a previous fast retry. */
++#ifndef M6_RX_RETRY
++#define M6_RX_RETRY 1
++#endif
++struct ncm_retry {
++    long long next;
++    unsigned good, completed, submit, fast, cut;
++};
++
++static unsigned ncm_retry_ms(struct ncm_retry* x, int empty_error, int rc, long long now)
++{
++    unsigned wait;
++    if (empty_error) {
++        ++x->completed;
++        wait = 50;
++    } else if (rc && rc != ETIMEDOUT) {
++        ++x->submit;
++        wait = 100;
++    } else
++        return 0;  /* an ordinary empty read, including a pending transfer */
++    if (M6_RX_RETRY && x->good >= 4 && now >= x->next &&
++        (empty_error == USB_EMPTY_ERROR || (!empty_error && (rc == EAGAIN || rc == EINTR || rc == EBUSY)))) {
++        x->next = now + 250;
++        ++x->fast;
++        x->cut += wait - 8;
++        wait = 8;
++    }
++    x->good = 0;
++    return wait;
++}
++
+ /* NCM in, with what the transfers end with (car 2026-11-23: no frame came from the iPhone; the reads may fail) */
+ static void* ncm_rx(void* arg)
+ {
+     static unsigned char b[65536];
+     unsigned long long reads = 0, empty = 0, bytes = 0, fin, fout;
+     unsigned last_status = 0, logged = 0;
++    struct ncm_retry retry = {0};
+     long long next = ms_now() + 10000;
+     (void)arg;
++    g_usb.ncm_in.defer_empty = !g_opt.wireless;
+     while (!g_stop && !usb_gone()) {
+         unsigned actual = 0;
+         const int rc = usb_xfer(&g_usb.ncm_in, b, g_usb.ntb_in + 2048, 1000, &actual);
+@@ -192,6 +227,8 @@ static void* ncm_rx(void* arg)
+             if (!reads++)
+                 hexdump("ncm: first transfer in", b, actual < 48 ? actual : 48);
+             bytes += actual;
++            if (rc || (g_usb.ncm_in.status & 0x0a000000u)) retry.good = 0;
++            else if (retry.good < 4) ++retry.good;
+             ncm_input(b, actual);
+         } else {
+             ++empty;
+@@ -200,11 +237,21 @@ static void* ncm_rx(void* arg)
+                 say("ncm: read ended without data: result %d, status %08x", rc, g_usb.ncm_in.status);
+             }
+             last_status = g_usb.ncm_in.status;
+-            if (rc && rc != ETIMEDOUT)
++            if (!g_opt.wireless) {
++                unsigned wait;
++                if (g_stop || usb_gone()) break;
++                wait = ncm_retry_ms(&retry, g_usb.ncm_in.empty_error, rc, ms_now());
++                if (wait) sleep_ms(wait);
++            } else if (rc && rc != ETIMEDOUT)
+                 sleep_ms(100);
+         }
+         if (ms_now() >= next) {
+             next = ms_now() + 10000;
++            if (!g_opt.wireless) {
++                say("m6cp: rx t=%lld completeErrors=%u submitErrors=%u quick=%u cutMs=%u",
++                    ms_now(), retry.completed, retry.submit, retry.fast, retry.cut);
++                retry.completed = retry.submit = retry.fast = retry.cut = 0;
++            }
+             ncm_counts(&fin, &fout);
+             say("ncm: %llu transfers in (%llu bytes), %llu empty, frames %llu in / %llu out, %llu send errors", reads,
+                 bytes, empty, fin, fout, g_send_errors);
+diff --git a/tools/m6_latency/README.md b/tools/m6_latency/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8491a397c16a14fa54c67089a4c2b1f6b115fd16
+--- /dev/null
++++ b/tools/m6_latency/README.md
+@@ -0,0 +1,38 @@
++# M6 有线 CarPlay 227 · 本地实验 2
++
++基于 [valinet/nbt-aacp 的 227 预发行版](https://github.com/valinet/nbt-aacp/releases/tag/v2027.01.01.227-ad47da27)，提交 `ad47da27ae29faa440ef2311c4837b9ae23f5832`。保留上游许可和版权说明。这里提供应用源码改动与离线测试，未产出车辆更新包。
++
++## 适用条件
++
++车主在同一次有线会话里拔掉注电器的独立电源后，旋钮选框和画面立刻变流畅，音乐原本正常。尚未观测到车机 USB 实际错误、重试或手机发送时序。现有改动针对电脑中可以稳定复现的等待和恢复问题。若手机或供电设备推迟提供数据，车机仍须等数据到达。
++
++- 有线网络读取。在至少 4 次正常收到数据后，带错误状态且无数据的完成，或 EAGAIN、EINTR、EBUSY 这几种临时失败，最多每 250 ms 可快速重试一次。满足条件时，原来 50 或 100 ms 的暂停缩短至 8 ms。连续出错恢复原间隔。普通等待、已经挂起的传输、取消与设备离开分别处理。驱动超时、包长、充电和音频协议不变。编译时设置 `M6_RX_RETRY=0` 可关闭加速。
++- 视频。有线前台有足够缓冲时把帧与 6 字节结束标记合并，`M6_JOIN_AUD=0` 可撤销合写。保留短写尾部。解码器无进展 1 秒或退出时解除写入等待，重新接通后等待关键帧再报告就绪。断开和暂停必须能恢复。
++- 旋钮。中断后按原截止时间等待可读事件。发送和回复计数使用同一把锁。默认保持上游 40 ms 检查周期和积压保护。`M6_WHEEL_SINGLE` 与 `M6_WHEEL_TAIL` 两个实验开关均为 0。它们虽能缩短部分单格等待，却会拉长部分连续旋转的等待。
++- 播放列表。以第一次实际请求为 5 秒冷却期起点，避免冷启动初期首次翻页被挡。此项独立于有线卡顿的判断。
++
++## 离线复测
++
++Windows、Python 3、Git 和 Visual Studio 2022 MSVC x86 工具。可用 `M6_VCVARS` 指定 vcvars 批处理文件。上游原始仓库位于同级 upstream。在开发仓库根目录运行下列命令。使用新的结果目录以保留上一次对照。
++
++```powershell
++python -B -X utf8 tools/m6_latency/replay.py ../upstream ../results/replay-new
++python -B -X utf8 tools/m6_latency/scan.py --self-test
++```
++
++replay.py 编译原始、关闭合写、默认、单格和连续加速 5 个版本。结果含 summary.json、single-replay.csv 和 candidate-replay.csv。F 为固定间隔，J 为不规则间隔，B 为成批回复，P 预先积压 6 条，W 为无线逻辑对照。每组 12 格。每版另测 26 项上游检查、4,804 组单格、25,000 组混合输入、20,000 组写入和 832 种分帧。仅在电脑使用模拟时钟，不可据此预测实车帧率。
++
++scan.py 可对一个或多个已经导出到本机的文本日志作只读统计。输出按文件顺序编号，不复制行内容。缺少记录表示无观测。m6cp 的 wheel、body、fifo、ncm 最多每类约 5 秒汇总一次，rx 约 10 秒。最后一个窗口可能不输出。cutMs 表示按策略少等待的毫秒数，不代表实测端到端改善。连续试验应比较同一脚本和等长时段的接外电、拔外电、再接外电记录，不要把原始私人日志放入云端。
++
++## 编译准备
++
++```powershell
++python -B -X utf8 tools/m6_latency/application.py check
++python -B -X utf8 tools/m6_latency/application.py prepare
++```
++
++本机已有同级 deps227/local 固定版本依赖。新工作区缺依赖时用 fetch 下载。prepare 独立暂存，只处理应用及所需库。check 与 build 在缺编译器或许可配置目录时返回 3。检测到目录也不代表授权有效，须由 QNX 工具验证。可用 NBT_QNX650 和 QNX_CONFIGURATION 分别指向已授权的官方 Windows SDP 6.5 和现有配置目录。请勿把许可证、凭据或工具链放进源码。环境就绪后运行 `python -B -X utf8 tools/m6_latency/application.py build`，只生成 nbt_carplay 应用，仍需在虚拟 NBT 检查加载、运行与退出。本目录不处理安装和车机访问。
++
++## 已知边界
++
++同级 results/227-lab2 保存本机 32 位 Linux 联测、虚拟 NBT 和 Windows 证据。虚拟 NBT 跑了上游界面、原二进制加载检查和改动模块的独立测试。Linux 的全源链接使用上游 USB 测试替身，未启用 AltScreen。没有完成定制 QNX 主程序的整机实测。没有使用实车、iPhone 会话或真实供电盒。
+diff --git a/tools/m6_latency/application.py b/tools/m6_latency/application.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..98c9ad3838c23e294e3062b7d72ba11358f872c2
+--- /dev/null
++++ b/tools/m6_latency/application.py
+@@ -0,0 +1,115 @@
++# SPDX-License-Identifier: GPL-3.0-only
++"""Prepare pinned libraries and build nbt_carplay alone. No vehicle, package, or installer operations."""
++from pathlib import Path
++import argparse,hashlib,os,re,sys,subprocess,tarfile,json,datetime
++HERE=Path(__file__).resolve().parent
++TREE=Path(os.environ.get('M6_TREE',HERE.parents[1])).resolve()
++CACHE=Path(os.environ.get('M6_CACHE',TREE.parent/'deps227')).resolve()
++LIBS=CACHE/'local'
++sys.path.insert(0,str(TREE/'scripts'))
++import build_qnx as qnx, carplay_deps as deps, ffmpeg_qnx as av
++deps.ROOT=av.ROOT=qnx.ROOT=CACHE
++TLS='mbedtls-3.6.7'
++TLS_SHA='a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6'
++BASE='ad47da27ae29faa440ef2311c4837b9ae23f5832'
++def digest(b):return hashlib.sha256(b).hexdigest()
++def require(ok,what):
++    if not ok:raise SystemExit(what)
++def toolcheck():
++    status={'compiler_present':qnx.toolchain_ok(),'configuration_dir_present':qnx.license_ok()}
++    print('QNX SDP 6.5 prerequisites:',status,flush=True)
++    return all(status.values())
++def getlibs():
++    from urllib.request import urlopen
++    LIBS.mkdir(parents=True,exist_ok=True)
++    for n,t,c,u,_ in deps.DEPS:
++        deps.checkout(n,t,c,u)
++    a=LIBS/(TLS+'.tar.bz2')
++    if not a.exists():
++        with urlopen('https://github.com/Mbed-TLS/mbedtls/releases/download/'+TLS+'/'+a.name,timeout=90) as r: blob=r.read()
++        require(digest(blob)==TLS_SHA,'Unrecognized TLS archive')
++        a.write_bytes(blob)
++    require(digest(a.read_bytes())==TLS_SHA,'TLS archive changed')
++    av.checkout()
++    av.yasm()
++    print('Pinned dependency cache ready.',flush=True)
++def checklibs():
++    for n,t,c,u,_ in list(deps.DEPS)+[('ffmpeg',av.FFMPEG_TAG,av.FFMPEG_COMMIT,None,None)]:
++        p=LIBS/(n+'-'+t)
++        require((p/'.git').is_dir(),'Missing '+n)
++        require(subprocess.check_output(['git','-C',str(p),'rev-parse','HEAD'],text=True).strip()==c,'Revision changed: '+n)
++        require(not subprocess.check_output(['git','-C',str(p),'status','--porcelain']),'Dirty: '+n)
++    require(digest((LIBS/(TLS+'.tar.bz2')).read_bytes())==TLS_SHA,'TLS digest')
++    require(digest((LIBS/'yasm-1.3.0-win64.exe').read_bytes())==av.YASM_SHA256,'Assembler digest')
++class Stage:
++    def __init__(self,w):self.work=w;self.count=0
++    def add(self,name,data):
++        path=(self.work/name).resolve()
++        require(self.work in path.parents,'Out of stage')
++        path.parent.mkdir(exist_ok=True,parents=True)
++        path.write_bytes(data)
++        self.count+=1
++def stage():
++    checklibs()
++    run=CACHE/('build-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
++    w=run/'work'
++    w.mkdir(parents=True)
++    st=Stage(w)
++    # Package the app sources and their headers only. Use pristine TLS sources, with
++    # the same three unsupported compiler/CPU optimizations off as on QNX x86.
++    for f in (TREE/'src').rglob('*.h'):
++        st.add(f.relative_to(TREE),f.read_bytes())
++    for n in qnx.CARPLAY:
++        f=(TREE/'src/carplay'/(n+'.c')).resolve()
++        st.add(f.relative_to(TREE),f.read_bytes())
++    with tarfile.open(LIBS/(TLS+'.tar.bz2')) as tf:
++        for item in tf:
++            if not item.isfile():continue
++            require(item.name.startswith(TLS+'/') and '..' not in Path(item.name).parts,'Archive path')
++            blob=tf.extractfile(item).read()
++            if item.name.endswith('/include/mbedtls/mbedtls_config.h'):
++                for option in ['MBEDTLS_AESNI_C','MBEDTLS_HAVE_ASM','MBEDTLS_PADLOCK_C']:
++                    blob,n=re.subn(rb'^#define '+option.encode()+rb'[ \t]*$',b'/* Unsupported x86 assembly on QNX GCC 4.4 */',blob,flags=re.M)
++                    require(n==1,'Unexpected configuration')
++            st.add(item.name,blob)
++    deps.add_carplay_deps(st)
++    # ffmpeg_qnx includes this builder in its compiled-library cache key.
++    recipe=CACHE/'scripts/build_qnx.py'
++    template=(TREE/'scripts/build_qnx.py').read_bytes()
++    recipe.parent.mkdir(parents=True,exist_ok=True)
++    if not recipe.exists():recipe.write_bytes(template)
++    require(recipe.read_bytes()==template,'FFmpeg builder cache changed')
++    av.add_ffmpeg(st)
++    for n in qnx.CARPLAY:require((w/'src/carplay'/(n+'.c')).is_file(),'source missing: '+n)
++    print('Prepared',st.count,'files for',len(qnx.CARPLAY),'application units.',flush=True)
++    print('Staging folder',run,flush=True)
++    return run
++def main():
++    require(sys.flags.optimize==0,'Use standard Python mode')
++    require(subprocess.check_output(['git','rev-parse','HEAD'],cwd=TREE,text=True).strip()==BASE,'Expected 227 branch at the recorded base commit')
++    parser=argparse.ArgumentParser()
++    parser.add_argument('mode',choices=['fetch','prepare','check','build'])
++    op=parser.parse_args().mode
++    ready=toolcheck()
++    if op=='check':checklibs();return 0 if ready else 3
++    if op=='fetch':getlibs();checklibs();return 0
++    if op=='build' and not ready:return 3
++    run=stage()
++    if op=='prepare':return 0
++    # Only qcc can establish that the license is valid. No substitute if it fails.
++    qnx.use_toolchain()
++    out=run/'bin';out.mkdir()
++    w=run/'work'
++    with (run/'build.log').open('w',encoding='utf8') as log:
++        b=qnx.Build(w,out,log,4)
++        try:
++            qnx.mbedtls(b)
++            qnx.ffmpeg(b)
++            tls=w/TLS
++            qnx.carplay(b,['-I'+(tls/'include').as_posix()],[(tls/'library'/n).as_posix() for n in ['libmbedtls.a','libmbedx509.a','libmbedcrypto.a']])
++        finally:b.pool.shutdown()
++    f=out/'nbt_carplay'
++    require(f.is_file() and f.read_bytes().startswith(b'\x7fELF\x01'),'No QNX application produced')
++    print(f,digest(f.read_bytes()))
++    return 0
++if __name__=='__main__':sys.exit(main())
+diff --git a/tools/m6_latency/compat.h b/tools/m6_latency/compat.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..918576ffb85e3766352db6e7f1260c585fe78d31
+--- /dev/null
++++ b/tools/m6_latency/compat.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ * Win32 host only. Supply POSIX interfaces for the upstream FIFO input test.
++ * No vehicle interfaces. Unused system operations are inert. */
++#pragma once
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <io.h>
++#include <fcntl.h>
++#include <string.h>
++#include <stdint.h>
++#include <errno.h>
++__declspec(dllimport) void __stdcall Sleep(unsigned long);
++__declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
++#define __attribute__(x)
++#define F_OK 0
++#define CLOCK_MONOTONIC 1
++typedef intptr_t ssize_t;
++typedef unsigned pthread_t;
++typedef int fd_set;
++struct timeval { long tv_sec, tv_usec; };
++#define FD_ZERO(x) (*(x)=0)
++#define FD_SET(x,y) (*(y)=x)
++static int sim;
++static long long ticks;
++static int clock_gettime(int id, struct timespec *t) {
++    long long ms=sim?ticks:(long long)GetTickCount64();
++    t->tv_sec=ms/1000; t->tv_nsec=(long)(ms%1000)*1000000; return 0;
++}
++static void usleep(int usec) { if(sim)ticks+=usec/1000; else Sleep(usec/1000); }
++static int pthread_create(pthread_t *t,void *a,void *(*fn)(void *),void *b){*t=0;return 1;}
++static void pthread_detach(pthread_t t){}
++static int fake_wait(int ms);
++static int fake_read(char *buf, unsigned n);
++#define access(p,m) (-1)
++#define open(p,m) (1)
++#define close(fd) ((void)0)
++#define read(fd,b,n) fake_read((b),(unsigned)(n))
++#define select(n,r,w,e,t) fake_wait((t)->tv_usec/1000)
+diff --git a/tools/m6_latency/decoder.h.in b/tools/m6_latency/decoder.h.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff799df760f4efeb1a6e3c4463b66a0db8533137
+--- /dev/null
++++ b/tools/m6_latency/decoder.h.in
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ * Test upstream NAL splitting with the bytes captured by the fake writer.
++ * The decoder itself is replaced by a frame sequence check. */
++static unsigned char g_input[16000], g_au[16000];
++static unsigned g_au_len, g_au_slices, delivered, pos, chunk, split_at;
++static long g_au_mark;
++static int g_quit=0,g_side=0;
++static struct { int bench; } dec_opt={1};
++static struct { long long last_alive; } g_win;
++#define AU_SIZE sizeof(g_au)
++#define INPUT_SIZE sizeof(g_input)
++#define CP_ALIVE "\0\0\0\1\x0c"
++#define SN_MARK "\0\0\0\1\x1f"
++#define g_opt dec_opt
++#define now_ms() ticks
++#define unlink(path) ((void)0)
++#define window_policy() ((void)0)
++#define side_camera() 0
++#define stats_maybe() ((void)0)
++#define mark_out() exit(84)
++static void decode(const unsigned char* p,size_t n) {
++    ++delivered;
++    if(n<7 || p[n-1]!=(unsigned char)delivered)exit(85);
++}
++static int decoder_read(void *buf, size_t n){
++    if(pos==used){
++        if(delivered!=40)exit(86); /* no extra next frame or EOF to release the last picture */
++        return 0;
++    }
++    if(n>chunk)n=chunk;
++    if(split_at>pos && n>split_at-pos)n=split_at-pos;
++    if(n>used-pos)n=used-pos;
++    memcpy(buf,received+pos,n);pos+=(unsigned)n;return (int)n;
++}
++#undef read
++#define read(fd,b,n) decoder_read(b,n)
++/*DECODER*/
++#undef read
++#undef g_opt
++static void parser_checks(void) {
++    static const unsigned char aud[6]={0,0,0,1,9,240};
++    unsigned char v[16]={0,0,0,1,0x65,0x80,1};
++    g_opt.wireless=0;
++    delay_ms=limit=used=calls=interrupt_write=0;
++    for(unsigned i=1;i<=40;i++){
++        v[4]=i%8==1?0x65:0x41; v[6]=(unsigned char)i;
++        visible_frame(v,7,sizeof(v),aud,6);
++    }
++    unsigned count=0;
++    for(chunk=1;chunk<=64;++chunk){
++        for(split_at=0;split_at<13;split_at++){
++            pos=delivered=0;
++            if(read_session(1)!=0 || delivered!=40)exit(87);
++            ++count;
++        }
++    }
++    printf("parser_cases=%u frames_per_case=40\n",count);
++}
+\ No newline at end of file
+diff --git a/tools/m6_latency/fifo.h.in b/tools/m6_latency/fifo.h.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfbb6bedad3f711b5e3873a35b32d9517862bd83
+--- /dev/null
++++ b/tools/m6_latency/fifo.h.in
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: GPL-3.0-only */
++#ifndef FD_SETSIZE
++#define FD_SETSIZE 32
++#endif
++static volatile int g_closing;
++static unsigned fifo_logs, calls, used, limit, interrupt_write;
++static unsigned char received[10000];
++static char fifo_log[256];
++#define say(...) (fifo_logs++,snprintf(fifo_log,sizeof(fifo_log),__VA_ARGS__))
++static int g_fifo=1, g_params_n=0, delay_ms=0;
++static long long g_fifo_retry;
++static FILE *g_dump;
++static unsigned char g_params[8];
++#define fcntl(...) (0)
++#define airplay_key_frame() ((void)0)
++static int test_write(const unsigned char *p,unsigned n) {
++    if(interrupt_write){interrupt_write=0;errno=EINTR;return -1;}
++    ticks+=delay_ms;
++    if(limit && n>limit)n=limit;
++    if(n>sizeof(received)-used)exit(72);
++    memcpy(received+used,p,n);used+=n;++calls;
++    return (int)n;
++}
++#define write(fd,b,n) test_write(b,n)
++/*EXTRACT*/
++#undef say
++#undef write
++static void fifo_checks(void){
++    unsigned char frame[8200],expected[8200];
++    static const unsigned char aud[6]={0,0,0,1,9,240};
++    int delays[]={1,32,33,120,2};
++    g_opt.fifo="simulated";
++    g_opt.wireless=0;
++    memset(frame,0,sizeof(frame));
++    for(int i=0;i<5;i++){
++        delay_ms=delays[i];
++        if(i==4)ticks+=5100;
++        if(fifo_write(frame,3)!=0)exit(73);
++    }
++    printf("fifo_logs=%u last=%s\n",fifo_logs,fifo_log);
++    if(fifo_logs!=(STOCK?0:2))exit(74);
++    if(fifo_logs && !strstr(fifo_log,"writes=4 over32ms=2 maxWriteMs=120"))exit(75);
++    delay_ms=0;
++    unsigned normal=0;
++    for(unsigned i=0;i<20000;i++){
++        unsigned n=i%8191+1;
++        unsigned capacity=n+6;
++        if(i>=10000){
++            if(i%7==0)n=0;
++            capacity=n+i%8;
++            g_opt.wireless=i%3==0;
++            limit=i%2==0?37:0;
++            interrupt_write=i%11==0;
++        }
++        used=calls=0;
++        memset(frame,(int)(i&255),n);
++        memset(frame+n,0xEE,8);
++        memcpy(expected,frame,n);
++        memcpy(expected+n,aud,sizeof(aud));
++        visible_frame(frame,n,capacity,aud,sizeof(aud));
++        if(used!=n+6 || memcmp(expected,received,n+6))exit(76);
++        for(unsigned j=capacity;j<n+8;j++)if(frame[j]!=0xEE)exit(77);
++        if(i<10000) normal+=calls;
++        if(!limit && calls!=((!n || (!STOCK && M6_JOIN_AUD && !g_opt.wireless && capacity-n>=6))?1u:2u))exit(78);
++    }
++    printf("frame_cases=20000 normal_write_calls=%u\n",normal);
++}
+\ No newline at end of file
+diff --git a/tools/m6_latency/host.c b/tools/m6_latency/host.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0dd00567ec5a9dda2df6423f319e39229720029
+--- /dev/null
++++ b/tools/m6_latency/host.c
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ * Replay through the actual 227 input_thread, not a port of wheel_flush.
++ * Every FIFO read and returned backlog is deterministic. */
++#include "compat.h"
++#if STOCK
++#define M6_WHEEL_SINGLE 0
++#endif
++#define main original_checks
++#include "test_input_host.c"
++#undef main
++#include "fifo_probe.h"
++#include "decoder_probe.h"
++static int interrupted, spurious_read;
++static int cursor, total, retries, errors;
++static long long release;
++static int closed,acked,rt,spacing,highwater,group_ms,group_phase,preload_ms;
++static unsigned char seen;
++static long long due[32];
++static void model(void){
++    if(!closed)return;
++    for(;seen<g_count;seen++){
++        long long when=g_sent[seen].at+rt;
++        if(seen&&when<due[seen-1]+spacing)when=due[seen-1]+spacing;
++        due[seen]=when;
++        if((int)seen+1-acked>highwater) highwater=seen+1-acked;
++    }
++    long long cutoff=ticks;
++    if(group_ms)cutoff-=(ticks-10000+group_phase)%group_ms;
++    while(acked<(int)seen && due[acked]<=cutoff)++acked;
++    g_backlog=(int)seen-acked+(ticks-10000<preload_ms?6:0);
++}
++static struct event { long long at; const char* line; } ev[12];
++static void init(int pending, int until){
++    ticks=10000;
++    g_home_due=g_dashboard=g_home_asked=0;
++#if !STOCK
++    last_turn_ms=turn_gap_ms=0;
++    wheel_sample_ms=wheel_peak=0;
++#endif
++    g_opt.wireless=0;
++    release=ticks+until; g_backlog=pending;
++    cursor=total=retries=g_count=0;
++    g_wheel=0;g_wheel_held=0;
++    g_select=g_back=g_home=0;g_opt.knob_invert=0;
++    g_opt.input="synthetic-fifo";
++}
++static void add(int offset,const char* l){ev[total].at=ticks+offset;ev[total++].line=l;}
++static void advance(long long t){
++    if(t>ticks)ticks=t;
++    if(closed) model(); else if(ticks>=release)g_backlog=0;
++}
++static int fake_wait(int ms){
++    model();
++    if(interrupted==1){interrupted=2; errno=EINTR;return -1;}
++    if(ms<=0||ms>40||++retries>500)exit(81);
++    if(cursor<total && ev[cursor].at<=ticks+ms) {advance(ev[cursor].at); return 1;}
++    advance(ticks+ms);
++    return 0;
++}
++static int fake_read(char* buf,unsigned n){
++    model();
++    if(cursor==total){ if(g_wheel && interrupted==2)spurious_read=1; return 0; }
++    struct event e=ev[cursor++];
++    advance(e.at);
++    size_t sz=strlen(e.line);
++    if(sz>n)exit(82);
++    memcpy(buf,e.line,sz);return (int)sz;
++}
++static void expect(int ok,const char* name){
++    if(!ok){if(errors<5)fprintf(stderr,"failed: %s, t=%lld, n=%u\n",name,ticks,g_count);++errors;}
++}
++static void run_input(void){input_thread(0);expect(!g_wheel && cursor==total,"drain");}
++static void single(int pending,int duration){
++    init(pending,duration);
++    add(0,"R 65536 1\n");run_input();
++    int waited=(int)(g_sent[0].at-10000);
++    int ready=pending<=4?0:duration>1000?1000:duration;
++    expect(g_count==2 && knob_is(0,0,0,0,1) && knob_is(1,0,0,0,0),"rotation");
++    expect(waited>=ready && waited<=1000 && waited-ready<=39,"bounds");
++    if(ready==0)expect(waited==0,"unloaded");
++    if(!STOCK && M6_WHEEL_SINGLE && pending>4 && ready>0 && ready<=160)expect(waited-ready<=9,"fast single");
++    if(pending==5) printf("D %d %d %d\n",duration,waited,retries);
++}
++static uint32_t seed=451;
++static unsigned draw(void){seed=seed*1664525u+1013904223u;return seed>>8;}
++static void stress(void){
++    /* Same sign bursts then press and release. Backlog is an externally imposed stall,
++     * not computed from HID sends. Deliberately vary arrival times and split batches. */
++    int pending=(int)(draw()%26), dur=(int)(draw()%1501);
++    init(pending,dur);
++    int n=1+draw()%8, dir=(draw()&1)?1:-1, t=0, sum=0;
++    g_opt.knob_invert=draw()&1;
++    for(int i=0;i<n;++i){
++        add(t,dir==1?"R 65536 1\n":"R 65536 -1\n");
++        t+=1+draw()%120;
++    }
++    add(t,"K 23 1\n");add(t+15,"K 23 0\n");run_input();
++    expect(g_count>=4 && g_count<=18 && g_count%2==0,"batch count");
++    for(unsigned j=0;j+2<g_count;j+=2){
++        int step=(signed char)g_sent[j].r[3];
++        expect(step && knob_is(j,0,0,0,step) && knob_is(j+1,0,0,0,0),"turn before key");
++        sum+=step;
++    }
++    expect(sum==(g_opt.knob_invert?-dir:dir)*n,"steps");
++    expect(knob_is(g_count-2,1,0,0,0) && knob_is(g_count-1,0,0,0,0),"push order");
++    expect(g_sent[g_count-2].at==10000+t,"push not delayed");
++}
++static void feedback(int interval,int response,int serial,int variable,int radio){
++    init(0,0);
++    closed=1;seen=0;acked=highwater=0;rt=response;spacing=serial;
++    g_opt.wireless=radio;
++    int t=0;
++    for(int i=0;i<12;++i) {
++        add(t,"R 65536 1\n");
++        int gap=interval;
++        if(variable) {
++            gap=interval/2+(int)(draw()%(interval+1));
++            if(draw()%10==0)gap+=40+(int)(draw()%180);
++        }
++        t+=gap;
++    }
++    run_input();
++    int sum=0,max_wait=0;
++    for(unsigned j=0;j<g_count;j+=2){
++        int step=(signed char)g_sent[j].r[3];
++        int wait=(int)(g_sent[j].at-ev[sum].at);
++        expect(wait>=0,"causal");
++        expect(step>0 && knob_is(j,0,0,0,step) && knob_is(j+1,0,0,0,0),"feedback pair");
++        if(wait>max_wait)max_wait=wait;
++        sum+=step;
++    }
++    expect(sum==12 && g_count<=24 && highwater<=6,"feedback guard");
++    printf("%c %d %d %d %d %d %u %lld %d\n",preload_ms?'P':group_ms?'B':radio?'W':variable?'J':'F',interval,response,serial,max_wait,highwater,g_count,g_sent[g_count-2].at-ev[11].at,retries);
++    closed=0;g_opt.wireless=0;
++}
++int main(void){
++    if(original_checks()) return 2;
++    sim=1;
++    for(int d=0;d<=1200;d++){
++        single(0,d);single(4,d);single(5,d);single(20,d);
++    }
++    for(int i=0;i<25000;++i) stress();
++    init(8,4000);add(0,"R 65536 1\n");add(4,"R 65536 -1\n");add(1500,"R 65536 1\n");
++    run_input();
++    expect(g_count==2 && knob_is(0,0,0,0,1),"reversal");
++    expect(g_sent[0].at==11500,"cancelled turns must not restart the hold deadline");
++    printf("reversal_wait=%lld\n",g_sent[0].at-11500);
++    init(10,4000);add(0,"R 65536 1\n");add(13,"K 4 1\n");add(15,"K 4 0\n");
++    run_input();
++    expect(g_count==4 && knob_is(0,0,0,0,1) && knob_is(2,4,0,0,0) && knob_is(3,0,0,0,0),"back");
++    expect(g_sent[0].at==10013,"forced by back");
++    init(1,0); add(0,"R 65536 1\n"); add(51,"R 65536 -1\n");run_input();
++    expect(g_count==4 && knob_is(0,0,0,0,1) && knob_is(2,0,0,0,-1),"unloaded reversal");
++    for(int i=15;i<=200;i+=5)
++        for(int latency=10;latency<=300;latency+=5)
++            for(int space=1;space<=61;space+=10)feedback(i,latency,space,0,0);
++    for(int c=0;c<32000;c++){
++        int dt=15+draw()%181;
++        int latency=1+draw()%350;
++        int service=1+draw()%71;
++        feedback(dt,latency,service,1,0);
++        if(c<500)feedback(dt,latency,service,1,1);
++    }
++    init(0,0); add(0,"K 3 1\n"); add(30,"K 3 0\n"); run_input();
++    expect(g_count==4 && knob_is(0,2,0,0,0) && knob_is(2,4,0,0,0) && g_sent[2].at==10710,"menu then back");
++    init(0,0); add(0,"K 3 1\n"); add(40,"K 23 1\n"); add(43,"K 23 0\n"); run_input();
++    expect(g_count==4 && knob_is(2,1,0,0,0) && !g_home_due,"menu cancelled by push");
++    init(7,24);interrupted=1;add(0,"R 65536 1\n");input_thread(0);interrupted=0;
++    printf("select_spurious_read=%d\n",spurious_read);
++    expect(STOCK ? spurious_read && !g_count : !spurious_read && g_count==2,"interruption handled");
++    for(int c=0;c<30000;++c){
++        int dt=12+draw()%140;
++        int latency=1+draw()%100;
++        int service=1+draw()%12;
++        group_ms=30+draw()%301;
++        group_phase=draw()%group_ms;
++        feedback(dt,latency,service,1,0);
++    }
++    group_ms=0;
++    /* Six unrelated reports pending BEFORE the first detent. A fast follow-up
++     * can arrive while the phone is still digesting that first report. */
++    for(int c=0;c<30000;++c) {
++        int dt=12+draw()%155;
++        int latency=1+draw()%250;
++        int service=1+draw()%42;
++        preload_ms=1+draw()%160;
++        if(c&1){group_ms=30+draw()%271;group_phase=draw()%group_ms;}
++        else group_ms=0;
++        feedback(dt,latency,service,1,0);
++    }
++    preload_ms=group_ms=0;
++    fifo_checks();
++    parser_checks();
++    printf("errors=%d\n",errors);return !!errors;
++}
+diff --git a/tools/m6_latency/replay.py b/tools/m6_latency/replay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e00fd253c4ee1a8e793e5f6602f7317bf0d786e1
+--- /dev/null
++++ b/tools/m6_latency/replay.py
+@@ -0,0 +1,102 @@
++# SPDX-License-Identifier: GPL-3.0-only
++"""Replay stock and local M6 input logic using the checked out source. No USB or NBT."""
++import json, os, pathlib, statistics, subprocess, tempfile, sys
++P=pathlib.Path
++root=P(__file__).resolve().parent
++dev=root.parents[1]
++reference=P(sys.argv[1]).resolve() if len(sys.argv)>1 else dev.parent/'upstream'
++report=P(sys.argv[2]) if len(sys.argv)>2 else dev.parent/'results'
++def run(cmd,wd):
++    r=subprocess.run(cmd,cwd=wd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=90)
++    data=r.stdout.decode("utf-8","replace")
++    if r.returncode: raise RuntimeError((cmd,r.returncode,[l[:165] for l in data.splitlines() if "fail" in l or "WRONG" in l][:5],data[-440:]))
++    return data
++
++def build(home,label,stock,tail,join):
++    vc=P(os.environ.get('M6_VCVARS',r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsamd64_x86.bat'))
++    if not vc.is_file(): raise SystemExit("Set M6_VCVARS to MSVC's vcvars batch file.")
++    part=home/label/'carplay'
++    part.mkdir(parents=True)
++    for f in ('cp_input.c','cp.h','cp_location.h','cp_dr.h','test_input_host.c','../wifi/bt_address.h','cp_screen.c'):
++        path=part/f
++        path.parent.mkdir(exist_ok=True)
++        local=dev/'src/carplay'/f
++        data=(reference/'src/carplay'/f).read_bytes() if stock else local.read_bytes()
++        path.write_bytes(data)
++    for f in ('host.c','compat.h'): (part/f).write_bytes((root/f).read_bytes())
++    for h in ('pthread.h','unistd.h','sys/select.h'):
++        (part/h).parent.mkdir(exist_ok=True)
++        (part/h).write_bytes(b'/* compat.h */\n')
++    data=(part/'cp_screen.c').read_text(encoding='utf-8')
++    begin='static int fifo_write(' if stock else 'static void fifo_stats('
++    body=data[data.index(begin):data.index('/* with pause_hidden:')]
++    if stock:
++        old=data[data.index('            if (on)\n                fifo_write(annexb, on);'):data.index('            ++g_frames;')]
++        assert 'fifo_write(aud, sizeof(aud));' in old
++        body+='static void visible_frame(unsigned char* annexb,unsigned on,unsigned cap,const unsigned char* aud,unsigned len){\n'+old.replace('sizeof(aud)','len')+'}\n'
++    else:
++        assert 'visible_frame(annexb, on, annexb == body ? cap : out_cap, aud, sizeof(aud)))' in data
++    (part/'fifo_probe.h').write_bytes((root/'fifo.h.in').read_text(encoding='utf8').replace('/*EXTRACT*/',body).encode())
++    decoder=(reference/'src/android_auto/decoder/nbt_decoder.c').read_text(encoding='utf8')
++    logic=decoder[decoder.index('static void nal_unit('):decoder.index('/* ---- the boot picture')]
++    (part/'decoder_probe.h').write_bytes((root/'decoder.h.in').read_text(encoding='utf8').replace('/*DECODER*/',logic).encode())
++    defines='' if label=='default' else f'/DM6_WHEEL_TAIL={tail} /DM6_JOIN_AUD={join}'+(' /DM6_WHEEL_SINGLE=1' if label=='single' else '')
++    (part/'build.cmd').write_bytes((f'@call "{vc}" >nul\r\n@if errorlevel 1 exit /b 1\r\n@cl /nologo /I. /TC /utf-8 /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /DSTOCK={stock} {defines} host.c /Fe:host.exe\r\n').encode())
++    run(['cmd.exe','/d','/c','build.cmd'],part)
++    output=run([str(part/'host.exe')],part)
++    rows={k:[] for k in 'DFJWBP'}
++    log=[]
++    for l in output.splitlines():
++        if l[:1] in rows and l[1:2]==' ':
++            rows[l[0]].append(tuple(map(int,l.split()[1:])))
++        else: log.append(l)
++    assert "errors=0" in log and "all as intended" in log
++    assert [len(x) for x in rows.values()]==[1201,15694,32000,500,30000,30000]
++    return rows,dict(upstream_passed=sum(l.endswith(" ok") for l in log),single=4804,keys=25000,other=6,
++        probes=[l for l in log if l.startswith(('select_','fifo_logs','frame_','reversal_','parser_'))])
++
++def compare(a,b):
++    assert len(a)==len(b) and all(x[:3]==y[:3] for x,y in zip(a,b))
++    def changes(i):
++        d=[y[i]-x[i] for x,y in zip(a,b)]
++        return dict(faster=sum(v<0 for v in d),same=d.count(0),slower=sum(v>0 for v in d),
++                    best_ms=min(d),worst_ms=max(d),mean_delta_ms=round(statistics.mean(d),3))
++    return dict(n=len(a),max_wait=changes(3),last_turn=changes(6),peak_pending=max(t[4] for t in b),
++                increased_reports=sum(x[5]<y[5] for x,y in zip(a,b)),
++                extra_polls_max=max(y[7]-x[7] for x,y in zip(a,b)))
++def main():
++    baseline=run(['git','rev-parse','HEAD'],reference).strip()
++    if baseline!='ad47da27ae29faa440ef2311c4837b9ae23f5832': raise ValueError('Expected pristine 227 in reference directory')
++    run(['git','diff','--quiet','HEAD','--','src/carplay','src/android_auto/decoder/nbt_decoder.c'],reference)
++    res={}
++    with tempfile.TemporaryDirectory(prefix='cp227-') as td:
++        for name,stock,tail,join in [('stock',1,0,0),('timing',0,0,0),('default',0,0,1),('single',0,0,1),('candidate',0,1,1)]:
++            r,s=build(P(td),name,stock,tail,join)
++            assert s['upstream_passed']==26
++            assert s['probes'][1]=='select_spurious_read='+str(stock)
++            assert 'frame_cases=20000 normal_write_calls='+str(10000 if join else 20000) in s['probes']
++            assert 'parser_cases=832 frames_per_case=40' in s['probes']
++            if stock: ref=r
++            if name=='timing': assert r==ref
++            if name=='default':
++                assert r==ref
++                assert s['probes'][0]=='reversal_wait=0'
++            if name=='single':
++                assert all(r[k]==ref[k] for k in 'FJBW')
++            assert r['W']==ref['W']
++            assert all(y[1]<=x[1] for x,y in zip(ref['D'],r['D']))
++            s['extra_wait_ms_1_120']=statistics.mean(x[1]-x[0] for x in r['D'][1:121])
++            for k in 'FJWBP': s[k]=compare(ref[k],r[k])
++            res[name]=s
++            if name in ('single','candidate'):
++                report.mkdir(exist_ok=True,parents=True)
++                import csv
++                with (report/(name+'-replay.csv')).open('w',newline='') as f:
++                    c=csv.writer(f)
++                    c.writerow(['type','trial','interval','reply','service','old_peak','new_peak','old_last','new_last','old_reports','new_reports','old_checks','new_checks'])
++                    for k in 'FJBP':
++                        for i,(x,y) in enumerate(zip(ref[k],r[k])):
++                            c.writerow([k,i,*x[:3],x[3],y[3],x[6],y[6],x[5],y[5],x[7],y[7]])
++                print(name,'preload max wait test',s['P']['max_wait'])
++    (report/'summary.json').write_bytes((json.dumps(res,indent=2)+'\n').encode())
++if __name__=='__main__': main()
+diff --git a/tools/m6_latency/scan.py b/tools/m6_latency/scan.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..423c35d19341ce33d2d01e002f513df11fa4e927
+--- /dev/null
++++ b/tools/m6_latency/scan.py
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: GPL-3.0-only
++"""Read local exported text only. Output contains counts, no file names or raw lines."""
++import re,json,sys
++from pathlib import Path
++
++# Positive evidence only. Missing messages are not measurements of zero delay.
++patterns={
++ 'usb_full_speed_12mbit':r'usb: interface \d+ is on a full-speed link',
++ 'unplug':r'usb: the iPhone was unplugged',
++ 'knob_final_dropped_max':r'nbt_knob: end forwarded=\d+ dropped=(\d+)',
++ 'event_warn_unanswered_max':r'airplay: event connection: (\d+) messages not answered yet',
++ 'event_send_timeout_ms_max':r'airplay: event connection: (?:a message|our answer) not taken in (\d+) ms',
++ 'screen_warn_fifo_ms_max':r"screen: the write into the decoder's FIFO took (\d+) ms",
++ 'ncm_tx_queue_full':r'ncm: send queue full',
++ 'ncm_final_send_errors_max':r'ncm: sender over: (\d+) send errors',
++ 'ncm_rx_overflow':r'ncm: receive buffer overflow',
++ 'm6_pending_max':r'm6cp: wheel .*?peakPending=(\d+)',
++ 'm6_wheel_hold_ms_max':r'm6cp: wheel .*?maxHoldMs=(\d+)',
++ 'm6_hid_call_ms_max':r'm6cp: wheel .*?maxHidCallMs=(\d+)',
++ 'm6_fifo_ms_max':r'm6cp: fifo .*?maxWriteMs=(\d+)',
++ 'm6_wheel_held_batches_window_max':r'm6cp: wheel .*?held=(\d+)',
++ 'm6_forced_batches_window_max':r'm6cp: wheel .*?forcedHeld=(\d+)',
++ 'm6_video_body_ms_max':r'm6cp: body .*?maxBodyMs=(\d+)',
++ 'm6_video_body_slow_window_max':r'm6cp: body .*?over32ms=(\d+)',
++ 'm6_fifo_slow_window_max':r'm6cp: fifo .*?over32ms=(\d+)',
++ 'm6_ncm_depth_max':r'm6cp: ncm .*?depth=(\d+)',
++ 'm6_ncm_queue_ms_max':r'm6cp: ncm .*?queueMs=(\d+)',
++ 'm6_ncm_send_ms_max':r'm6cp: ncm .*?sendMs=(\d+)',
++ 'm6_ncm_errors_window_max':r'm6cp: ncm .*?errors=(\d+)',
++ 'm6_ncm_packet_64':r'm6cp: ncm .*?packet=64\b',
++ 'm6_ncm_packet_512':r'm6cp: ncm .*?packet=512\b',
++ 'ncm_send_error':r'ncm: send of \d+ bytes: result ',
++ 'ncm_read_error':r'ncm: read ended without data:',
++ 'm6_decoder_stall_ms_max':r'screen: decoder FIFO stalled for (\d+) ms',
++ 'm6_fifo_cancel':r'screen: shutdown during FIFO write',
++ 'm6_rx_empty_errors_window_max':r'm6cp: rx .*?completeErrors=(\d+)',
++ 'm6_rx_submit_errors_window_max':r'm6cp: rx .*?submitErrors=(\d+)',
++ 'm6_rx_fast_retries_window_max':r'm6cp: rx .*?quick=(\d+)',
++ 'm6_rx_nominal_reduction_ms_window_max':r'm6cp: rx .*?cutMs=(\d+)',
++ 'video_stream_end':r'screen: stream ended after \d+ frames',
++}
++def scan(lines):
++    rx={k:re.compile(v) for k,v in patterns.items()}
++    found={}
++    for line in lines:
++        for key,pat in rx.items():
++            m=pat.search(line)
++            if not m: continue
++            item=found.setdefault(key,dict(matches=0))
++            item['matches']+=1
++            if m.lastindex: item['max']=max(item.get('max',0),int(m[1]))
++    return found
++def check():
++    s=scan(["usb: interface 1 is on a full-speed link (64-byte packets, 12 Mbit/s, not 480)",
++            "dump person PRIVATE MAC phone address",
++            "airplay: event connection: 28 messages not answered yet",
++            "airplay: event connection: 22 messages not answered yet",
++            "screen: the write into the decoder's FIFO took 1185 ms (44 bytes)",
++            "m6cp: wheel t=345 batches=8 held=3 forcedHeld=1 peakPending=6 maxHoldMs=120 maxHidCallMs=12",
++            "m6cp: fifo t=8080 writes=6 over32ms=2 maxWriteMs=41",
++            "m6cp: body t=8042 frames=10 over32ms=3 maxBodyMs=116",
++            "m6cp: ncm t=5 tx=1 depth=6 queueMs=12 sendMs=9 errors=3 packet=64",
++            "m6cp: ncm t=8922 tx=990 depth=2 queueMs=15 sendMs=3 errors=0 packet=512",
++            "ncm: sender over: 7 send errors, 0 frames dropped (queue full)"])
++    assert 'PRIVATE' not in str(s) and len(s)==19
++    assert s['m6_ncm_queue_ms_max']==dict(matches=2,max=15)
++    assert s['m6_ncm_depth_max']['max']==6 and s['m6_ncm_send_ms_max']['max']==9
++    assert s['m6_ncm_errors_window_max']['max']==3
++    assert s['m6_video_body_ms_max']['max']==116
++    assert s['m6_ncm_packet_512']==s['m6_ncm_packet_64']==dict(matches=1)
++    assert not scan(['m6cp: ncm packet=640', 'm6cp: ncm packet=5120', 'm6cp: body maxBodyMs=?'])
++    assert s['event_warn_unanswered_max']==dict(matches=2,max=28)
++    assert s['m6_hid_call_ms_max']['max']==12 and s['m6_fifo_ms_max']['max']==41
++    assert s['m6_pending_max']['max']==6 and s['m6_wheel_hold_ms_max']['max']==120
++    assert s['screen_warn_fifo_ms_max']['max']==1185 and not scan([])
++    r=scan(["m6cp: rx t=999 completeErrors=2 submitErrors=9 quick=1 cutMs=42",
++            "screen: decoder FIFO stalled for 1004 ms, waiting for a clean frame"])
++    assert r['m6_rx_fast_retries_window_max']==dict(matches=1,max=1)
++    assert r['m6_rx_nominal_reduction_ms_window_max']['max']==42
++    assert r['m6_decoder_stall_ms_max']['max']==1004
++    print("OK")
++if __name__=="__main__":
++    if sys.argv[1:]==['--self-test']: check()
++    elif len(sys.argv)>1:
++        for i,path in enumerate(sys.argv[1:],1):
++            with Path(path).open(encoding='utf-8',errors='replace') as f:
++                print(json.dumps(dict(sample=i,observed_only=scan(f)),indent=2))
++    else: print("python scan.py --self-test  |  python scan.py A.log B.log")
